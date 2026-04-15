@@ -61,7 +61,7 @@ class LMSFTRecipe(Recipe):
 
         dp_model = context.get_data_parallel_model()
 
-        unit = LMSFTUnit(dp_model)
+        unit = self._create_train_unit(dp_model, context)
 
         dataset = context.get_dataset_as(LMSFTDataset)
 
@@ -131,6 +131,11 @@ class LMSFTRecipe(Recipe):
         return context.create_trainer(
             unit, data_reader, valid_units, valid_data_readers
         )
+
+    def _create_train_unit(
+        self, dp_model: Module, context: RecipeContext
+    ) -> TrainUnit[SequenceBatch]:
+        return LMSFTUnit(dp_model)
 
     @property
     @override

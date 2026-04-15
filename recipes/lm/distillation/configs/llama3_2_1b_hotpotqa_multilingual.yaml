@@ -1,0 +1,69 @@
+# Distillation config: student=llama3_2_1b, teacher=llama3_2_3b
+# Data: mHotpotQA multilingual (EN/ID/JA/KO/TH/VI), 5867 train examples
+# Algorithm: Hinton logit distillation
+
+model:
+  name: llama3_2_3b_instruct
+  dtype: bfloat16
+
+teacher_model:
+  name: llama3_1_8b_instruct
+
+tokenizer:
+  name: llama3_2_3b_instruct
+
+dataset:
+  chat_mode: true
+  max_seq_len: 4096
+  max_num_tokens: 8192
+  config_overrides:
+    sources:
+      train:
+      - path: /fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual
+        split: train
+        weight: 1.0
+
+kd_algorithm: hinton
+hinton_alpha: 0.5
+hinton_temperature: 2.0
+
+trainer:
+  mixed_precision:
+    mode: static
+    dtype: bfloat16
+  activation_checkpointing:
+    mode: layerwise
+  data_parallelism: fsdp
+
+optimizer:
+  name: adamw
+  config:
+    lr: 5e-5
+    betas: [0.9, 0.999]
+    weight_decay: 0.01
+    impl: fused
+
+lr_scheduler:
+  name: cosine_annealing
+  config:
+    final_lr_scale: 0.2
+
+regime:
+  num_steps: 100
+  validate_every_n_steps: 10
+  checkpoint_every_n_steps: 10
+  keep_last_n_checkpoints: 1
+  publish_metrics_every_n_steps: 2
+  save_model_only: false
+  export_hugging_face: true
+
+common:
+  torch:
+    default_sdpa: torch_flash
+  metric_recorders:
+    tensorboard:
+      enabled: true
+    wandb:
+      enabled: false
+      project: spectrum
+      run_name: distill_llama3_2_1b_hotpotqa_multilingual

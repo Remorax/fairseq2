@@ -160,7 +160,7 @@ class SamplingSequenceGenerator(SequenceGenerator):
 
         self._step_hooks: dict[int, StepHook] = OrderedDict()
 
-    @torch.inference_mode()
+    @torch.no_grad()
     @override
     def __call__(
         self, prompt_seqs: Tensor, prompt_seqs_layout: BatchLayout

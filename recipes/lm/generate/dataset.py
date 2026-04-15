@@ -53,14 +53,19 @@ class LMGenerateDataset:
         builder.shard(gangs.dp.rank, gangs.dp.size, allow_uneven=True)
 
         # Encode source texts.
-        text_encoder = tokenizer.create_encoder(mode="prompt")
-
         def encode(example: dict[str, Any]) -> dict[str, Any]:
             id_ = example.get("id")
 
-            source = example["src"]
+            if "messages" in example:
+                encoder = tokenizer.create_encoder(mode="as_is")
+                source = encoder.apply_chat_template(
+                    example["messages"], add_generation_prompt=True, tokenize=False
+                )
+            else:
+                encoder = tokenizer.create_encoder(mode="prompt")
+                source = example["src"]
 
-            indices = text_encoder(source)
+            indices = encoder(source)
 
             return {"id": id_, "prompt": source, "indices": indices}
 

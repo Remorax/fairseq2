@@ -12,6 +12,8 @@ from typing import final
 
 from typing_extensions import override
 
+from torch.nn import Module
+
 from fairseq2.assets import AssetCardError, AssetStore
 from fairseq2.error import InternalError, raise_operational_system_error
 from fairseq2.gang import GangError, Gangs, raise_operational_gang_error
@@ -23,8 +25,10 @@ from fairseq2.models import (
     ModelNotKnownError,
     _maybe_get_model_family,
 )
+from fairseq2.nn.fsdp import FSDPWrapper
+from fairseq2.nn.fsdp.unified import to_fsdp
 from fairseq2.nn.utils.module import broadcast_module, remove_parametrizations
-from fairseq2.recipe.config import ReferenceModelSection
+from fairseq2.recipe.config import ReferenceModelSection, TrainerSection
 from fairseq2.recipe.error import ModelCheckpointNotFoundError
 from fairseq2.recipe.internal.asset_config import _AssetConfigOverrider
 from fairseq2.recipe.internal.compile import _compile_model

@@ -15,10 +15,16 @@ dataset:
         split: "sft_train"
         weight: 1.0
 model:
-  name: "llama3_2_1b"
+  name: "llama3_2_3b"
+  dtype: bfloat16
 tokenizer:
-  name: "llama3_2_1b"
+  name: "llama3_2_3b"
+trainer:
+  activation_checkpointing:
+    mode: layerwise
 common:
+  torch:
+    default_sdpa: torch_flash
   metric_recorders:
     wandb:
       enabled: False

@@ -88,18 +88,24 @@ tokenizer_config_overrides:
 name: llama3_8b
 base: llama3
 model_arch: llama3_8b
+checkpoint: "hg://meta-llama/Meta-Llama-3-8B"
+tokenizer: "hg://meta-llama/Meta-Llama-3-8B"
 
 ---
 
 name: llama3_8b_instruct
 base: llama3_instruct
 model_arch: llama3_8b
+checkpoint: "hg://meta-llama/Meta-Llama-3-8B-Instruct"
+tokenizer: "hg://meta-llama/Meta-Llama-3-8B-Instruct"
 
 ---
 
 name: llama3_70b
 base: llama3
 model_arch: llama3_70b
+checkpoint: "hg://meta-llama/Meta-Llama-3-70B"
+tokenizer: "hg://meta-llama/Meta-Llama-3-70B"
 
 # legacy
 num_shards: 8
@@ -109,6 +115,8 @@ num_shards: 8
 name: llama3_70b_instruct
 base: llama3_instruct
 model_arch: llama3_70b
+checkpoint: "hg://meta-llama/Meta-Llama-3-70B-Instruct"
+tokenizer: "hg://meta-llama/Meta-Llama-3-70B-Instruct"
 
 # legacy
 num_shards: 8
@@ -118,18 +126,24 @@ num_shards: 8
 name: llama3_1_8b
 base: llama3
 model_arch: llama3_1_8b
+checkpoint: "hg://meta-llama/Llama-3.1-8B"
+tokenizer: "hg://meta-llama/Llama-3.1-8B"
 
 ---
 
 name: llama3_1_8b_instruct
 base: llama3_instruct
 model_arch: llama3_1_8b
+checkpoint: "hg://meta-llama/Llama-3.1-8B-Instruct"
+tokenizer: "hg://meta-llama/Llama-3.1-8B-Instruct"
 
 ---
 
 name: llama3_1_70b
 base: llama3
 model_arch: llama3_1_70b
+checkpoint: "hg://meta-llama/Llama-3.1-70B"
+tokenizer: "hg://meta-llama/Llama-3.1-70B"
 
 # legacy
 num_shards: 8
@@ -139,6 +153,8 @@ num_shards: 8
 name: llama3_1_70b_instruct
 base: llama3_instruct
 model_arch: llama3_1_70b
+checkpoint: "hg://meta-llama/Llama-3.1-70B-Instruct"
+tokenizer: "hg://meta-llama/Llama-3.1-70B-Instruct"
 
 # legacy
 num_shards: 8
@@ -148,30 +164,40 @@ num_shards: 8
 name: llama3_2_1b
 base: llama3
 model_arch: llama3_2_1b
+checkpoint: "hg://meta-llama/Llama-3.2-1B"
+tokenizer: "hg://meta-llama/Llama-3.2-1B"
 
 ---
 
 name: llama3_2_1b_instruct
 base: llama3_instruct
 model_arch: llama3_2_1b
+checkpoint: "hg://meta-llama/Llama-3.2-1B-Instruct"
+tokenizer: "hg://meta-llama/Llama-3.2-1B-Instruct"
 
 ---
 
 name: llama3_2_3b
 base: llama3
 model_arch: llama3_2_3b
+checkpoint: "hg://meta-llama/Llama-3.2-3B"
+tokenizer: "hg://meta-llama/Llama-3.2-3B"
 
 ---
 
 name: llama3_2_3b_instruct
 base: llama3_instruct
 model_arch: llama3_2_3b
+checkpoint: "hg://meta-llama/Llama-3.2-3B-Instruct"
+tokenizer: "hg://meta-llama/Llama-3.2-3B-Instruct"
 
 ---
 
 name: llama3_3_70b_instruct
 base: llama3_instruct
 model_arch: llama3_1_70b
+checkpoint: "hg://meta-llama/Llama-3.3-70B-Instruct"
+tokenizer: "hg://meta-llama/Llama-3.3-70B-Instruct"
 
 # legacy
 num_shards: 8
