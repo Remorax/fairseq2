@@ -56,3 +56,6 @@ class LMDistillationConfig(LMSFTConfig):
 
     opd_vllm_max_model_len: int = 4096
     """Maximum sequence length (prompt + generation) for vLLM. Determines KV cache size; set to max_seq_len + opd_max_gen_len, not the model's native max."""
+
+    opd_rollout_every_n_steps: int = 1
+    """Generate student rollouts every N training steps. Steps in between fall back to dataset responses. Set >1 to trade some on-policy-ness for speed (useful when weight sync + generation is expensive)."""

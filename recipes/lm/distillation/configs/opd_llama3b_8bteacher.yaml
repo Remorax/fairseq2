@@ -61,12 +61,13 @@ regime:
   validate_every_n_steps: 200
   checkpoint_every_n_steps: 200
   publish_metrics_every_n_steps: 10
+  keep_last_n_checkpoints: null
   save_model_only: false
   export_hugging_face: true
 
 common:
   torch:
-    default_sdpa: torch_flash
+    default_sdpa: torch
   metric_recorders:
     tensorboard:
       enabled: true

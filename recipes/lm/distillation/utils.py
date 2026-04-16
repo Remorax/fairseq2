@@ -12,6 +12,7 @@ weight-sync, and divergence logic without copying code.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,19 @@ from fairseq2.nn import BatchLayout
 
 if TYPE_CHECKING:
     pass
+
+def _silence_vllm_loggers() -> None:
+    """Silence all vLLM loggers registered so far.
+
+    vLLM calls init_logger(__name__) in each submodule, creating individual
+    Logger objects that ignore a level set on the "vllm" parent before import.
+    This iterates the live logger registry and sets every vllm.* logger to
+    ERROR so only genuine failures are shown.
+    """
+    for name, obj in logging.Logger.manager.loggerDict.items():
+        if name.startswith("vllm") and isinstance(obj, logging.Logger):
+            obj.setLevel(logging.ERROR)
+    logging.getLogger("vllm").setLevel(logging.ERROR)
 
 
 # ── Divergence functions ──────────────────────────────────────────────────────
@@ -128,9 +142,10 @@ def generate_with_vllm(
     Returns list[B] of list[num_rollouts] of 1-D generated token id tensors.
     """
     from vllm import SamplingParams  # type: ignore[import]
+    from vllm.inputs.data import TokensPrompt
 
     sampling_params = SamplingParams(temperature=1.0, max_tokens=max_gen_len, n=num_rollouts)
-    prompts = [prompt_seqs[i, :l].tolist() for i, l in enumerate(prompt_lens)]
+    prompts = [TokensPrompt(prompt_token_ids=prompt_seqs[i, :l].tolist()) for i, l in enumerate(prompt_lens)]
 
     outputs = engine.generate(  # type: ignore[attr-defined]
         prompts=prompts, sampling_params=sampling_params, use_tqdm=False
@@ -154,33 +169,46 @@ def create_vllm_engine(
 ) -> object:
     """Create a vLLM LLM engine pinned to this rank's GPU, then put it to sleep.
 
-    vLLM v1 spawns an EngineCore subprocess via multiprocessing.spawn.  That
-    subprocess inherits the parent's environment at spawn time.  Two env
-    variables need to be patched before the spawn:
+    With VLLM_ENABLE_V1_MULTIPROCESSING=0 (InprocClient mode), vLLM runs in
+    the same process as the training rank.  Two problems must be solved:
 
-    1. CUDA_VISIBLE_DEVICES — restricted to LOCAL_RANK so each training rank's
-       vLLM subprocess lands on its own physical GPU rather than all defaulting
-       to device 0.
+    1. GPU device selection — UniProcExecutor._distributed_args() computes
+       local_rank from device_config.device, which is always "cuda" (no index),
+       so it defaults to 0 for every training rank.  All 8 ranks would load
+       their vLLM model on GPU 0 simultaneously → OOM.  We monkey-patch
+       _distributed_args() to return the correct LOCAL_RANK so each rank's
+       vLLM engine lands on its own GPU.
 
     2. torch.distributed env vars (RANK, WORLD_SIZE, MASTER_ADDR, etc.) — the
        vLLM worker tries to initialise its own process group; if it inherits
-       torchrun's values it will attempt to join the *training* group and hang
-       waiting for other ranks that will never respond.  Clearing them lets
-       vLLM form a clean single-rank group for its own use.
+       torchrun's values it will attempt to join the training group and hang.
+       We clear them so vLLM forms a clean single-rank group for its own use.
 
-    Both sets of variables are restored after LLM() returns.
+    Both patches are restored after LLM() returns.
     The engine is immediately put to sleep (level=1) so GPU memory is freed
     until the first rollout call.
+
+    Note: VLLM_ENABLE_V1_MULTIPROCESSING=1 (subprocess mode) would allow
+    CUDA_VISIBLE_DEVICES to correctly isolate each rank's GPU — but subprocess
+    mode serialises apply_model() arguments via msgpack IPC, which cannot
+    handle Python lambdas/closures.  InprocClient avoids this serialisation.
     """
     from vllm import LLM  # type: ignore[import]
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor  # type: ignore[import]
 
-    # Release PyTorch's caching allocator pages back to the CUDA driver so the
-    # vLLM subprocess (fresh CUDA context) can see them as free memory.
+    # Release PyTorch's caching allocator pages back to the CUDA driver.
     # During FSDP setup the full teacher model is temporarily resident on rank 0
-    # before sharding; those ~14 GB of pages stay cached even after sharding.
+    # before sharding; those cached pages would otherwise inflate vLLM's
+    # available-memory estimate.
     torch.cuda.empty_cache()
 
-    # env vars that must be hidden from the vLLM subprocess
+    # env vars that must be hidden from vLLM's distributed init.
+    # VLLM_ENABLE_V1_MULTIPROCESSING=1 (the default) makes vLLM spawn a
+    # subprocess EngineCore via SyncMPClient, which requires IPC serialization
+    # for apply_model() calls — lambdas/closures can't cross that boundary.
+    # Setting it to 0 forces InprocClient (same-process engine), which lets
+    # apply_model() call the lambda directly.  enable_sleep_mode is designed
+    # for exactly this in-process training+inference use case.
     _DIST_VARS = (
         "RANK", "LOCAL_RANK", "WORLD_SIZE",
         "MASTER_ADDR", "MASTER_PORT",
@@ -193,14 +221,29 @@ def create_vllm_engine(
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
-    # snapshot & patch
+    # snapshot & patch env vars
     saved: dict[str, str] = {}
     for key in _DIST_VARS:
         val = os.environ.pop(key, None)
         if val is not None:
             saved[key] = val
-    orig_cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(local_rank)
+    orig_v1_mp = os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING")
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+
+    # Patch UniProcExecutor._distributed_args to return the correct GPU index.
+    # In InprocClient mode the CUDA context is already initialised before
+    # LLM() is called, so CUDA_VISIBLE_DEVICES changes have no effect.
+    # _distributed_args() infers local_rank from device_config.device which is
+    # always "cuda" (no index) → always 0.  We override it to inject the
+    # training rank's LOCAL_RANK so vLLM calls set_device(local_rank) and
+    # loads its model on the correct GPU.
+    orig_distributed_args = UniProcExecutor._distributed_args
+
+    def _patched_distributed_args(self):  # type: ignore[no-untyped-def]
+        init_method, rank, _ = orig_distributed_args(self)
+        return init_method, rank, local_rank
+
+    UniProcExecutor._distributed_args = _patched_distributed_args  # type: ignore[method-assign]
 
     try:
         engine = LLM(
@@ -217,11 +260,15 @@ def create_vllm_engine(
             disable_log_stats=True,    # suppress per-iteration throughput logs
         )
     finally:
-        # restore CUDA_VISIBLE_DEVICES
-        if orig_cuda_vis is not None:
-            os.environ["CUDA_VISIBLE_DEVICES"] = orig_cuda_vis
+        # Silence all vLLM loggers now that they've been registered by LLM().
+        _silence_vllm_loggers()
+        # restore monkey-patch
+        UniProcExecutor._distributed_args = orig_distributed_args  # type: ignore[method-assign]
+        # restore VLLM_ENABLE_V1_MULTIPROCESSING
+        if orig_v1_mp is not None:
+            os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = orig_v1_mp
         else:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            os.environ.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
         # restore distributed env vars
         os.environ.update(saved)
 
@@ -246,8 +293,12 @@ def sync_student_weights_to_vllm(
     from fairseq2.models.hg import get_hugging_face_converter
 
     # Gather full student params — collective across FSDP ranks.
+    # Strip ._checkpoint_wrapped_module. from keys: activation checkpointing
+    # (CheckpointWrapper) inserts this attribute between layer indices and the
+    # actual layer module, but to_hg_state_dict expects clean fairseq2 keys.
     full_sd: dict[str, Tensor] = {
-        name: (param.full_tensor().detach() if isinstance(param, DTensor) else param.detach())
+        name.replace("._checkpoint_wrapped_module.", "."):
+        (param.full_tensor().detach() if isinstance(param, DTensor) else param.detach())
         for name, param in model.named_parameters()
     }
 
@@ -255,8 +306,17 @@ def sync_student_weights_to_vllm(
     converter = get_hugging_face_converter(model_family_name)
     hg_sd = converter.to_hg_state_dict(full_sd, model_config)
 
-    runner = engine.llm_engine.model_executor.driver_worker.model_runner  # type: ignore[attr-defined]
-    runner.model.load_weights(((k, v) for k, v in hg_sd.items()))
-
+    # vLLM v1 (>= 0.7): use apply_model() — takes a callable that receives the
+    # nn.Module and runs inside the engine's worker context.
+    # Earlier vLLM: fall back to the driver_worker path.
+    hg_items = list(hg_sd.items())
     del full_sd, hg_sd
+
+    if hasattr(engine, "apply_model"):  # type: ignore[attr-defined]
+        engine.apply_model(lambda m: m.load_weights(iter(hg_items)))  # type: ignore[attr-defined]
+    else:
+        runner = engine.llm_engine.model_executor.driver_worker.model_runner  # type: ignore[attr-defined]
+        runner.model.load_weights(iter(hg_items))
+
+    del hg_items
     torch.cuda.empty_cache()

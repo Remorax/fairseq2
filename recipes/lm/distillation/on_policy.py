@@ -20,7 +20,12 @@ from fairseq2.datasets import SequenceBatch
 from fairseq2.generation.sampling import SamplingSequenceGenerator, TopPSampler
 from fairseq2.metrics import MetricBag
 from fairseq2.metrics.aggregation import Mean
-from fairseq2.metrics.common import add_seq_batch_metrics, update_seq_batch_metrics
+from fairseq2.metrics.common import (
+    add_nll_loss_metric,
+    add_seq_batch_metrics,
+    update_nll_loss_metric,
+    update_seq_batch_metrics,
+)
 from fairseq2.models.clm import CausalLM
 
 from ..sft.recipe import LMSFTUnit
@@ -40,10 +45,18 @@ if TYPE_CHECKING:
 class OnPolicyDistillationUnit(LMSFTUnit):
     """GKD (Generalized Knowledge Distillation) training unit.
 
-    Each step, with probability `lambda_student` the response is replaced by a
-    student rollout (on-policy); otherwise the dataset response is used.  The
-    loss is D(teacher || student) over response tokens, where D is one of
-    forward KL, reverse KL, or JSD(beta).
+    Each step, with probability `opd_lambda` the response is replaced by a
+    student rollout (on-policy) and the training loss is KD divergence
+    (reverse KL / forward KL / JSD) between student and teacher over those
+    rollout tokens.  Otherwise the dataset response is used and the training
+    loss is standard NLL (cross-entropy) on the ground-truth tokens.
+
+    On on-policy steps a no-grad NLL pass on the dataset batch is also logged
+    so that student quality on gold responses is always visible.
+
+    Rollouts can be cached for `opd_rollout_every_n_steps` consecutive
+    on-policy steps before being regenerated, amortising the weight-sync +
+    generation cost when using vLLM.
     """
 
     def __init__(
@@ -62,6 +75,9 @@ class OnPolicyDistillationUnit(LMSFTUnit):
         self._num_rollouts = config.opd_num_rollouts
         self._max_gen_len = config.opd_max_gen_len
         self._use_vllm = config.opd_use_vllm
+        self._rollout_every_n_steps = config.opd_rollout_every_n_steps
+        self._cached_rollout_batch: SequenceBatch | None = None
+        self._rollout_cache_age: int = 0  # on-policy KD steps since last generation
 
         vocab_info = tokenizer.vocab_info
         self._pad_idx: int = vocab_info.pad_idx if vocab_info.pad_idx is not None else 0
@@ -99,6 +115,7 @@ class OnPolicyDistillationUnit(LMSFTUnit):
 
     @override
     def prepare_metric_bag(self, metric_bag: MetricBag) -> None:
+        add_nll_loss_metric(metric_bag)
         add_seq_batch_metrics(metric_bag)
         metric_bag.add("kd_loss", Mean())
 
@@ -106,9 +123,21 @@ class OnPolicyDistillationUnit(LMSFTUnit):
     def process_batch(
         self, batch: SequenceBatch, metric_bag: MetricBag
     ) -> tuple[Tensor, int]:
+        dataset_batch = batch
+
         if random.random() < self._lambda:
-            batch = self._make_onpolicy_batch(batch)
-        return self._compute_loss(batch, metric_bag)
+            # On-policy step: KD divergence on student rollouts is the training loss.
+            # Regenerate rollouts when cache is empty or has been used for N KD steps.
+            if self._cached_rollout_batch is None or self._rollout_cache_age >= self._rollout_every_n_steps:
+                self._cached_rollout_batch = self._make_onpolicy_batch(batch)
+                self._rollout_cache_age = 0
+            self._rollout_cache_age += 1
+            loss, n = self._compute_kd_loss(self._cached_rollout_batch, metric_bag)
+        else:
+            # Off-policy step: standard NLL on dataset responses is the training loss.
+            loss, n = self._compute_nll_loss(dataset_batch, metric_bag)
+
+        return loss, n
 
     # ── on-policy batch construction ──────────────────────────────────────────
 
@@ -196,9 +225,10 @@ class OnPolicyDistillationUnit(LMSFTUnit):
 
     # ── loss computation ──────────────────────────────────────────────────────
 
-    def _compute_loss(
+    def _compute_kd_loss(
         self, batch: SequenceBatch, metric_bag: MetricBag
     ) -> tuple[Tensor, int]:
+        """KD divergence loss on `batch` (typically rollout sequences). Grad flows."""
         model = cast(CausalLM, self._model)
         teacher = cast(CausalLM, self._teacher)
 
@@ -220,7 +250,46 @@ class OnPolicyDistillationUnit(LMSFTUnit):
         )
 
         n = target_batch.num_target_elements
-        metric_bag.get("kd_loss", Mean).update(kd_loss.detach().item(), weight=n)
+        metric_bag.get("kd_loss", Mean).update(kd_loss.detach() / n, weight=n)
         update_seq_batch_metrics(metric_bag, target_batch)
 
         return kd_loss, n
+
+    def _compute_nll_loss(
+        self, batch: SequenceBatch, metric_bag: MetricBag
+    ) -> tuple[Tensor, int]:
+        """Standard NLL (cross-entropy) loss on `batch`. Grad flows."""
+        model = cast(CausalLM, self._model)
+
+        input_batch, target_batch = batch.as_auto_regressive()
+        seqs, seqs_layout = input_batch.as_input()
+
+        nll = model(
+            seqs,
+            seqs_layout,
+            targets=target_batch.seqs,
+            target_mask=target_batch.target_mask,
+        )
+
+        n = target_batch.num_target_elements
+        update_nll_loss_metric(metric_bag, nll, num_targets=n)
+        update_seq_batch_metrics(metric_bag, target_batch)
+
+        return nll, n
+
+    def _log_nll(self, batch: SequenceBatch, metric_bag: MetricBag) -> None:
+        """Compute NLL on ground-truth dataset targets without gradient (logging only)."""
+        model = cast(CausalLM, self._model)
+
+        input_batch, target_batch = batch.as_auto_regressive()
+        seqs, seqs_layout = input_batch.as_input()
+
+        with torch.no_grad():
+            nll = model(
+                seqs,
+                seqs_layout,
+                targets=target_batch.seqs,
+                target_mask=target_batch.target_mask,
+            )
+
+        update_nll_loss_metric(metric_bag, nll.detach(), num_targets=target_batch.num_target_elements)

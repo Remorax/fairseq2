@@ -209,6 +209,6 @@ class _LLaMAHuggingFaceConverter(HuggingFaceConverter):
         hg_state_dict = convert_state_dict(state_dict, key_map)
 
         if config.tied_embeddings:
-            del hg_state_dict["lm_head.weight"]
+            hg_state_dict.pop("lm_head.weight", None)
 
         return hg_state_dict

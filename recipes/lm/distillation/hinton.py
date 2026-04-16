@@ -95,7 +95,7 @@ class HintonDistillationUnit(LMSFTUnit):
 
         n = target_batch.num_target_elements
         update_nll_loss_metric(metric_bag, nll_loss, num_targets=n)
-        metric_bag.get("kd_loss", Mean).update(kd_loss.detach().item(), weight=n)
+        metric_bag.get("kd_loss", Mean).update(kd_loss.detach() / n, weight=n)
         update_seq_batch_metrics(metric_bag, target_batch)
 
         return loss, n

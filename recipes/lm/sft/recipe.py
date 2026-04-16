@@ -99,7 +99,7 @@ class LMSFTRecipe(Recipe):
         valid_data_readers = []
 
         if config.dataset.valid_split is not None:
-            valid_unit = LMLossEvalUnit(dp_model)
+            valid_unit = self._make_eval_unit(dp_model)
 
             max_num_tokens = (
                 config.dataset.max_num_valid_tokens or config.dataset.max_num_tokens
@@ -131,6 +131,9 @@ class LMSFTRecipe(Recipe):
         return context.create_trainer(
             unit, data_reader, valid_units, valid_data_readers
         )
+
+    def _make_eval_unit(self, dp_model: Module) -> EvalUnit[SequenceBatch]:
+        return LMLossEvalUnit(dp_model)
 
     def _create_train_unit(
         self, dp_model: Module, context: RecipeContext
