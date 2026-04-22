@@ -1,30 +1,45 @@
 #!/bin/bash
 set -euo pipefail
 
-# Usage: bash eval_fs2.sh PREFIX [STEPS] [--metrics recall em ...]
+# Usage: bash eval_fs2.sh PREFIX [STEPS] [--resume] [--metrics recall em ...]
 # Examples:
 #   bash eval_fs2.sh opd_llama32_3bs_8bt_mhotpotqa4           # evaluate step 1000
 #   bash eval_fs2.sh opd_llama32_3bs_8bt_mhotpotqa4 1000      # evaluate step 1000
 #   bash eval_fs2.sh opd_llama32_3bs_8bt_mhotpotqa4 "1000 2000 3000"  # evaluate multiple steps
 #   bash eval_fs2.sh opd_llama32_3bs_8bt_mhotpotqa4 1000 --metrics recall em  # custom metrics
+#   bash eval_fs2.sh opd_llama32_3bs_8bt_mhotpotqa4 1000 --resume  # skip langs with existing summary
 
+RESUME=false
 PREFIX=$1
 CKPT_STEPS=${2:-1000}  # default to 1000 if not provided; can be space-separated list
-EXTRA_ARGS=("${@:3}")  # additional arguments for postprocess_fs2.py
+
+# Parse --resume out of remaining args, pass everything else to postprocess_fs2.py
+EXTRA_ARGS=()
+for arg in "${@:3}"; do
+    if [[ "$arg" == "--resume" ]]; then
+        RESUME=true
+    else
+        EXTRA_ARGS+=("$arg")
+    fi
+done
 
 # Convert space-separated string to array
 read -ra STEPS_ARRAY <<< "$CKPT_STEPS"
 
 FS2_CKPT_DIR="/fs/alvis0/viyer/spectrum/fs2/checkpoints/${PREFIX}/checkpoints"
 OUTPUT_DIR="/fs/alvis0/viyer/spectrum/fs2/checkpoints/${PREFIX}/outputs"
-TEST_DIR="/fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual/test"
+TEST_DIR="/fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual_rc/test"
 FS2_DIR="/fs/alvis0/viyer/spectrum/fs2/fairseq2"
 PYTHON="/home/viyer/miniconda3/envs/fs2/bin/python3"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+_free_port() { python3 -c "import socket; s=socket.socket(); s.bind(('',0)); p=s.getsockname()[1]; s.close(); print(p)"; }
+NGPUS=$(python3 -c "import torch; print(torch.cuda.device_count())")
+echo "Detected ${NGPUS} GPU(s)"
+
 # Output configuration (shared across all steps)
-TSV_PATH="/fs/alvis0/viyer/spectrum/fs2/results/results.tsv"
+TSV_PATH="/fs/alvis0/viyer/spectrum/fs2/results/results_rc.tsv"
 
 IN_DOMAIN_LANGS=("in" "th" "ko" "vi")
 OUT_DOMAIN_LANGS=("en" "ja")
@@ -59,6 +74,11 @@ for CKPT_STEP in "${STEPS_ARRAY[@]}"; do
         GEN_OUT_DIR="${LANG_DIR}/gen_output"
         mkdir -p "$LANG_DIR"
 
+        if $RESUME && compgen -G "${LANG_DIR}/summary*.json" > /dev/null 2>&1; then
+            echo "=== ${lang}: skipping (summary already exists, RESUME=true) ==="
+            continue
+        fi
+
         echo "=== ${lang}: generate (step ${CKPT_STEP}) ==="
         cat > "${LANG_DIR}/generate_cfg.yaml" <<YAML
 model:
@@ -90,7 +110,7 @@ common:
   assets:
     prev_checkpoint_dir: ${FS2_CKPT_DIR}
 YAML
-        (cd "$FS2_DIR" && torchrun --nproc_per_node=8 -m recipes.lm.generate \
+        (cd "$FS2_DIR" && torchrun --nproc_per_node="$NGPUS" --master_port="$(_free_port)" -m recipes.lm.generate \
             --config-file "${LANG_DIR}/generate_cfg.yaml" -- "${GEN_OUT_DIR}/")
 
         echo "=== ${lang}: score (step ${CKPT_STEP}) ==="

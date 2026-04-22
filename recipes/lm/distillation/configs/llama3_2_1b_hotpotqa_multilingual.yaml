@@ -16,6 +16,7 @@ dataset:
   chat_mode: true
   max_seq_len: 4096
   max_num_tokens: 8192
+  valid_split: test
   config_overrides:
     sources:
       train:
@@ -25,7 +26,7 @@ dataset:
 
 kd_algorithm: hinton
 hinton_alpha: 0.5
-hinton_temperature: 2.0
+temperature: 2.0
 
 trainer:
   mixed_precision:

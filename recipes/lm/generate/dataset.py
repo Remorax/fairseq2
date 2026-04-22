@@ -53,6 +53,8 @@ class LMGenerateDataset:
         builder.shard(gangs.dp.rank, gangs.dp.size, allow_uneven=True)
 
         # Encode source texts.
+        logged_count = [0]
+
         def encode(example: dict[str, Any]) -> dict[str, Any]:
             id_ = example.get("id")
 
@@ -64,6 +66,10 @@ class LMGenerateDataset:
             else:
                 encoder = tokenizer.create_encoder(mode="prompt")
                 source = example["src"]
+
+            if logged_count[0] < 5:
+                print(f"\n{'='*60}\n[PROMPT LOG {logged_count[0]+1}/5] id={id_}\n{'-'*60}\n{source}\n{'='*60}\n", flush=True)
+                logged_count[0] += 1
 
             indices = encoder(source)
 

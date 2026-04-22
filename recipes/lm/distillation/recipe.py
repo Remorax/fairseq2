@@ -48,6 +48,7 @@ class LMDistillationRecipe(LMSFTRecipe):
     # Set by _create_train_unit so _make_eval_unit can share the same teacher.
     _teacher: Module | None = None
     _distill_config: LMDistillationConfig | None = None
+    _opd_delegate: OnPolicyDistillationUnit | None = None
 
     @override
     def _create_train_unit(
@@ -89,14 +90,17 @@ class LMDistillationRecipe(LMSFTRecipe):
 
         model_holder = context._resolver.resolve(_ModelHolder, key="model")
         tokenizer = context.get_tokenizer()
-        return LMDistillationUnit(dp_model, teacher, config, tokenizer, model_holder)
+        train_unit = LMDistillationUnit(dp_model, teacher, config, tokenizer, model_holder)
+        if isinstance(train_unit._delegate, OnPolicyDistillationUnit):
+            self._opd_delegate = train_unit._delegate
+        return train_unit
 
     @override
     def _make_eval_unit(self, dp_model: Module) -> EvalUnit[SequenceBatch]:
         if self._teacher is None or self._distill_config is None:
             from ..sft.recipe import LMLossEvalUnit
             return LMLossEvalUnit(dp_model)
-        return LMDistillationEvalUnit(dp_model, self._teacher, self._distill_config)
+        return LMDistillationEvalUnit(dp_model, self._teacher, self._distill_config, self._opd_delegate)
 
     @property
     @override
@@ -137,11 +141,11 @@ class LMDistillationUnit(LMSFTUnit):
 
 
 class LMDistillationEvalUnit(EvalUnit[SequenceBatch]):
-    """Validation unit that logs both NLL loss and KD divergence.
+    """Validation unit that reports NLL and KD divergence on on-policy rollouts.
 
-    NLL measures how well the student fits the ground-truth responses.
-    KD divergence measures alignment with the teacher on the same responses.
-    Both are computed in a single student + teacher forward pass pair.
+    When an OPD delegate is provided, the eval batch is a student rollout
+    (cached from the last training step if val_skip_rollout=True, otherwise
+    freshly generated). For non-OPD algorithms, falls back to ground-truth.
     """
 
     def __init__(
@@ -149,11 +153,17 @@ class LMDistillationEvalUnit(EvalUnit[SequenceBatch]):
         model: Module,
         teacher: Module,
         config: LMDistillationConfig,
+        opd_delegate: OnPolicyDistillationUnit | None = None,
     ) -> None:
         self._model = model
         self._teacher = teacher
-        self._divergence = config.opd_divergence
-        self._jsd_beta = config.opd_jsd_beta
+        self._divergence = config.divergence
+        self._jsd_beta = config.jsd_beta
+        self._opd_delegate = opd_delegate
+        # When val_skip_rollout=True we reuse the last training rollout. Process it
+        # once per validation pass, not once per eval batch — otherwise every val
+        # batch re-scores the same sequences and inflates the metric sample count.
+        self._reported_cached_rollout_this_pass: bool = False
 
     @override
     def prepare_metric_bag(self, metric_bag: MetricBag) -> None:
@@ -162,44 +172,68 @@ class LMDistillationEvalUnit(EvalUnit[SequenceBatch]):
         metric_bag.add("kd_loss", Mean())
 
     @override
+    def set_train_step_nr(self, step_nr: int) -> None:
+        self._reported_cached_rollout_this_pass = False
+
+    @override
     def process_batch(self, batch: SequenceBatch, metric_bag: MetricBag) -> None:
         model = cast(CausalLM, self._model)
         teacher = cast(CausalLM, self._teacher)
 
-        input_batch, target_batch = batch.as_auto_regressive()
+        if self._opd_delegate is not None:
+            using_cached = self._opd_delegate._val_skip_rollout
+            if using_cached and self._reported_cached_rollout_this_pass:
+                return  # already scored the cached rollout once this pass
+            eval_batch = self._opd_delegate.get_eval_rollout_batch(batch)
+            if eval_batch is None:
+                return  # no cached rollout yet (validation before first training step)
+            if using_cached:
+                self._reported_cached_rollout_this_pass = True
+        else:
+            eval_batch = batch
+
+        input_batch, target_batch = eval_batch.as_auto_regressive()
         seqs, seqs_layout = input_batch.as_input()
 
-        # Single student + teacher forward pass — reuse logits for both NLL and KD.
         with torch.no_grad():
-            student_logits = model(seqs, seqs_layout)   # (B, S, V)
-            teacher_logits = teacher(seqs, seqs_layout)  # (B, S, V)
+            student_logits = model(seqs, seqs_layout)
+
+        # Move the masked student logits to CPU and delete the full tensor before
+        # the teacher forward. The full logits are ~674 MiB (2624 tok × 128K vocab ×
+        # bf16), and student intermediates left in the PyTorch cache add another
+        # ~363 MiB. Together they prevent the teacher FSDP layer unshard (~418 MiB
+        # contiguous) from succeeding. Offloading here frees ~1 GiB before the
+        # teacher forward, more than enough headroom.
+        if target_batch.target_mask is not None:
+            mask = target_batch.target_mask.bool()
+            student_logits_cpu = student_logits[mask].cpu()
+            target_tokens = target_batch.seqs[mask]
+        else:
+            student_logits_cpu = student_logits.reshape(-1, student_logits.size(-1)).cpu()
+            target_tokens = target_batch.seqs.reshape(-1)
+            mask = None
+
+        del student_logits
+        torch.cuda.empty_cache()
+
+        with torch.no_grad():
+            teacher_logits = teacher(seqs, seqs_layout)
+
+        if mask is not None:
+            t_logits = teacher_logits[mask]
+        else:
+            t_logits = teacher_logits.reshape(-1, teacher_logits.size(-1))
+        del teacher_logits
+
+        s_logits = student_logits_cpu.to(t_logits.device)
+        del student_logits_cpu
 
         n = target_batch.num_target_elements
 
-        # NLL loss on ground-truth targets.
-        if target_batch.target_mask is not None:
-            mask = target_batch.target_mask.bool()
-            nll = F.cross_entropy(
-                student_logits[mask].float(), target_batch.seqs[mask], reduction="sum"
-            )
-        else:
-            nll = F.cross_entropy(
-                student_logits.reshape(-1, student_logits.size(-1)).float(),
-                target_batch.seqs.reshape(-1),
-                reduction="sum",
-            )
+        nll = F.cross_entropy(s_logits.float(), target_tokens, reduction="sum")
         update_nll_loss_metric(metric_bag, nll.detach(), num_targets=n)
 
-        # KD divergence between student and teacher on ground-truth responses.
-        if target_batch.target_mask is not None:
-            mask = target_batch.target_mask.bool()
-            s_logits = student_logits[mask]
-            t_logits = teacher_logits[mask]
-        else:
-            s_logits = student_logits.reshape(-1, student_logits.size(-1))
-            t_logits = teacher_logits.reshape(-1, teacher_logits.size(-1))
-
-        kd_loss = compute_divergence(s_logits.detach(), t_logits, self._divergence, self._jsd_beta)
+        kd_loss = compute_divergence(s_logits, t_logits, self._divergence, self._jsd_beta)
         metric_bag.get("kd_loss", Mean).update(kd_loss.detach() / n, weight=n)
 
         update_seq_batch_metrics(metric_bag, target_batch)

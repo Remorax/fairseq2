@@ -12,15 +12,18 @@ weight-sync, and divergence logic without copying code.
 
 from __future__ import annotations
 
+import heapq
 import logging
 import os
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
 from torch.nn import Module
 
+from fairseq2.datasets import SequenceBatch
 from fairseq2.generation.sampling import SamplingSequenceGenerator
 from fairseq2.nn import BatchLayout
 
@@ -73,6 +76,43 @@ def _jsd(
     return beta * kl_t + (1.0 - beta) * kl_s
 
 
+def compute_veto_divergence(
+    student_logits: Tensor,
+    teacher_logits: Tensor,
+    divergence: str,
+    beta: float,
+) -> Tensor:
+    """Veto divergence: uses Q ∝ exp(z_T + beta*z_S) as the KD target.
+
+    Grad flows through `student_logits` only via the outer log-prob term; the
+    mixed-target Q treats z_S as stop-grad (detached) so it acts as a fixed
+    target per token, matching the algorithm's 'adaptive vetoing' semantics.
+    Reuses the already-computed (student_logits, teacher_logits) — no extra
+    model forward is needed.
+    """
+    # Upcast to fp32 (same reason as compute_divergence: 128K-vocab bf16
+    # log_softmax accumulates significant error).
+    s_f = student_logits.float()
+    t_f = teacher_logits.float()
+
+    # log Q = log_softmax(z_T + beta * stop_grad(z_S)); no grad wrt theta.
+    log_q = F.log_softmax(t_f + beta * s_f.detach(), dim=-1)
+    student_log_probs = F.log_softmax(s_f, dim=-1)
+
+    if divergence == "forward_kl":
+        # KL(Q || P_theta): only the cross-entropy term has nonzero grad.
+        q = log_q.exp()
+        return -(q * student_log_probs).sum()
+    elif divergence == "reverse_kl":
+        # KL(P_theta || Q).
+        student_probs = student_log_probs.exp()
+        return (student_probs * (student_log_probs - log_q)).sum()
+    else:
+        raise ValueError(
+            f"Veto supports 'forward_kl' or 'reverse_kl', got '{divergence}'."
+        )
+
+
 def compute_divergence(
     student_logits: Tensor,
     teacher_logits: Tensor,
@@ -87,7 +127,10 @@ def compute_divergence(
         divergence:     'forward_kl' | 'reverse_kl' | 'jsd'
         jsd_beta:       interpolation coefficient for JSD (ignored otherwise)
     """
-    student_log_probs = F.log_softmax(student_logits, dim=-1)
+    # Upcast both to fp32 before softmax. With a 128K Llama vocab, bf16 log_softmax
+    # accumulates significant error in logsumexp; asymmetric precision (student bf16,
+    # teacher fp32) also biases the gradient of reverse-KL / JSD.
+    student_log_probs = F.log_softmax(student_logits.float(), dim=-1)
     teacher_log_probs = F.log_softmax(teacher_logits.float(), dim=-1)
     teacher_probs = teacher_log_probs.exp()
 
@@ -135,6 +178,7 @@ def generate_with_vllm(
     prompt_lens: list[int],  # actual lengths
     num_rollouts: int,
     max_gen_len: int,
+    temperature: float = 1.0,
 ) -> list[list[Tensor]]:
     """Run vLLM generation using prompt token ids.
 
@@ -144,7 +188,7 @@ def generate_with_vllm(
     from vllm import SamplingParams  # type: ignore[import]
     from vllm.inputs.data import TokensPrompt
 
-    sampling_params = SamplingParams(temperature=1.0, max_tokens=max_gen_len, n=num_rollouts)
+    sampling_params = SamplingParams(temperature=temperature, max_tokens=max_gen_len, n=num_rollouts)
     prompts = [TokensPrompt(prompt_token_ids=prompt_seqs[i, :l].tolist()) for i, l in enumerate(prompt_lens)]
 
     outputs = engine.generate(  # type: ignore[attr-defined]
@@ -198,7 +242,7 @@ def create_vllm_engine(
 
     # Release PyTorch's caching allocator pages back to the CUDA driver.
     # During FSDP setup the full teacher model is temporarily resident on rank 0
-    # before sharding; those cached pages would otherwise inflate vLLM's
+    # before sharding; those cached pages would otherwise affect vLLM's
     # available-memory estimate.
     torch.cuda.empty_cache()
 
@@ -302,21 +346,168 @@ def sync_student_weights_to_vllm(
         for name, param in model.named_parameters()
     }
 
+    # Snapshot tensor IDs before conversion: to_hg_state_dict mutates full_sd
+    # in-place for Q/K projections (RoPE permutation), so those will be new
+    # tensor objects in hg_sd and won't match by id().
+    fs2_id_to_key: dict[int, str] = {id(v): k for k, v in full_sd.items()}
+
     # Rename keys and fix RoPE layout from fairseq2 → HuggingFace format.
     converter = get_hugging_face_converter(model_family_name)
     hg_sd = converter.to_hg_state_dict(full_sd, model_config)
+
+    # Audit key mapping using tensor identity: params that weren't modified
+    # (non-Q/K) share the same tensor object in hg_sd, so we can recover the
+    # exact fs2→hg key rename. Modified params (Q/K RoPE) appear as unmatched
+    # on both sides and are paired by count since they're always 1-to-1.
+    rename_map: dict[str, str] = {}
+    unmatched_hg: list[str] = []
+    matched_fs2: set[str] = set()
+    for hg_k, hg_v in hg_sd.items():
+        fs2_k = fs2_id_to_key.get(id(hg_v))
+        if fs2_k is not None:
+            matched_fs2.add(fs2_k)
+            if fs2_k != hg_k:
+                rename_map[fs2_k] = hg_k
+        else:
+            unmatched_hg.append(hg_k)
+    unmatched_fs2 = [k for k in full_sd if k not in matched_fs2]
+
+    assert len(hg_sd) == len(full_sd), (
+        f"Parameter count mismatch after conversion: {len(full_sd)} fairseq2 params → {len(hg_sd)} HuggingFace params"
+    )
 
     # vLLM v1 (>= 0.7): use apply_model() — takes a callable that receives the
     # nn.Module and runs inside the engine's worker context.
     # Earlier vLLM: fall back to the driver_worker path.
     hg_items = list(hg_sd.items())
+    loaded_keys: list[str] = []
+
+    def _load_and_track(m: Module) -> None:
+        consumed = list(hg_items)
+        m.load_weights(iter(consumed))
+        loaded_keys.extend(k for k, _ in consumed)
+
     del full_sd, hg_sd
 
     if hasattr(engine, "apply_model"):  # type: ignore[attr-defined]
-        engine.apply_model(lambda m: m.load_weights(iter(hg_items)))  # type: ignore[attr-defined]
+        engine.apply_model(_load_and_track)  # type: ignore[attr-defined]
     else:
         runner = engine.llm_engine.model_executor.driver_worker.model_runner  # type: ignore[attr-defined]
-        runner.model.load_weights(iter(hg_items))
+        _load_and_track(runner.model)
 
-    del hg_items
+    assert len(loaded_keys) == len(hg_items), (
+        f"Weight transfer incomplete: expected {len(hg_items)} params, loaded {len(loaded_keys)}"
+    )
+
+    del hg_items, loaded_keys
     torch.cuda.empty_cache()
+
+
+# ── Cross-rank batch balancing ────────────────────────────────────────────────
+
+
+def _karmarkar_karp_partitions(seqlen_list: list[int], k: int) -> list[list[int]]:
+    """Equal-size Karmarkar-Karp partitioning — minimizes max partition sum.
+
+    Vendored from verl/utils/seqlen_balancing.py (Apache 2.0, Bytedance).
+    Returns k lists of indices, each of the same length; deterministic given
+    the same inputs so every rank produces an identical assignment.
+    """
+    assert len(seqlen_list) % k == 0, f"{len(seqlen_list)} % {k} != 0"
+
+    class _Set:
+        def __init__(self) -> None:
+            self.sum = 0
+            self.items: list[tuple[int, int]] = []
+
+        def add(self, idx: int, val: int) -> None:
+            self.items.append((idx, val))
+            self.sum += val
+
+        def merge(self, other: "_Set") -> None:
+            for idx, val in other.items:
+                self.items.append((idx, val))
+                self.sum += val
+
+        def __lt__(self, other: "_Set") -> bool:
+            if self.sum != other.sum:
+                return self.sum < other.sum
+            if len(self.items) != len(other.items):
+                return len(self.items) < len(other.items)
+            return self.items < other.items
+
+    class _State:
+        def __init__(self, items: list[tuple[int, int]], k: int) -> None:
+            self.k = k
+            self.sets = [_Set() for _ in range(k)]
+            for i, (idx, v) in enumerate(items):
+                self.sets[i].add(idx, v)
+            self.sets.sort(reverse=True)
+
+        def merge(self, other: "_State") -> None:
+            for i in range(self.k):
+                self.sets[i].merge(other.sets[self.k - 1 - i])
+            self.sets.sort(reverse=True)
+
+        @property
+        def spread(self) -> int:
+            return self.sets[0].sum - self.sets[-1].sum
+
+        def __lt__(self, other: "_State") -> bool:
+            if self.spread != other.spread:
+                return self.spread > other.spread
+            return self.sets[0] > other.sets[0]
+
+    sorted_list = sorted([(s, i) for i, s in enumerate(seqlen_list)])
+    pq: list[_State] = []
+    for off in range(0, len(sorted_list), k):
+        items = [(sorted_list[off + i][1], sorted_list[off + i][0]) for i in range(k)]
+        heapq.heappush(pq, _State(items, k))
+    while len(pq) > 1:
+        a = heapq.heappop(pq)
+        b = heapq.heappop(pq)
+        a.merge(b)
+        heapq.heappush(pq, a)
+    return [[idx for idx, _ in s.items] for s in pq[0].sets]
+
+
+def balance_sequences_across_ranks(batch: SequenceBatch) -> SequenceBatch:
+    """Redistribute sequences across DP ranks so each rank has balanced total tokens.
+
+    All ranks must call this. Requires input tensors (seqs, target_mask) to have
+    identical shape on every rank — the caller must sync padding length first.
+    No-op on single-rank runs.
+    """
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return batch
+
+    world = dist.get_world_size()
+    rank = dist.get_rank()
+    local_bsz = batch.batch_size
+    device = batch.seqs.device
+
+    seqs_buf = [torch.empty_like(batch.seqs) for _ in range(world)]
+    dist.all_gather(seqs_buf, batch.seqs)
+    all_seqs = torch.cat(seqs_buf, dim=0)
+
+    all_mask: Tensor | None = None
+    if batch.target_mask is not None:
+        mask_buf = [torch.empty_like(batch.target_mask) for _ in range(world)]
+        dist.all_gather(mask_buf, batch.target_mask)
+        all_mask = torch.cat(mask_buf, dim=0)
+
+    local_lens = torch.tensor(list(batch.seq_lens), device=device, dtype=torch.long)
+    lens_buf = [torch.empty_like(local_lens) for _ in range(world)]
+    dist.all_gather(lens_buf, local_lens)
+    all_lens = torch.cat(lens_buf, dim=0).tolist()
+
+    partitions = _karmarkar_karp_partitions(all_lens, world)
+    my_idx = torch.tensor(partitions[rank], device=device, dtype=torch.long)
+
+    new_seqs = all_seqs.index_select(0, my_idx).contiguous()
+    new_mask = all_mask.index_select(0, my_idx).contiguous() if all_mask is not None else None
+    new_lens = [all_lens[i] for i in partitions[rank]]
+
+    assert len(new_lens) == local_bsz, f"{len(new_lens)} != {local_bsz}"
+
+    return SequenceBatch(new_seqs, new_lens, target_mask=new_mask)

@@ -22,40 +22,77 @@ class LMDistillationConfig(LMSFTConfig):
     kd_algorithm: str = "hinton"
     """Which KD algorithm to use ('hinton' or 'opd')."""
 
-    # ── Hinton distillation ───────────────────────────────────────────────────
+    # ── General KD params (shared across algorithms) ──────────────────────────
+    temperature: float = 1.0
+    """Softmax temperature applied to logits before computing the KD divergence."""
+
+    divergence: str = "forward_kl"
+    """Divergence to minimise: 'forward_kl', 'reverse_kl', or 'jsd'."""
+
+    jsd_beta: float = 0.5
+    """Beta coefficient for JSD(beta); interpolates between forward KL (beta→1) and reverse KL (beta→0)."""
+
+    num_rollouts: int = 1
+    """Number of rollouts (or hypotheses) to generate per prompt."""
+
+    max_gen_len: int = 256
+    """Maximum number of tokens to generate per rollout."""
+
+    # ── Hinton-specific ───────────────────────────────────────────────────────
     hinton_alpha: float = 0.5
     """Weight of the KD loss. Final loss = (1 - hinton_alpha) * NLL + hinton_alpha * KD."""
 
-    hinton_temperature: float = 2.0
-    """Softmax temperature for teacher and student logits in the KD loss."""
-
-    # ── On-Policy Distillation (GKD) ─────────────────────────────────────────
+    # ── On-policy distillation (OPD) ─────────────────────────────────────────
     opd_lambda: float = 0.5
     """Fraction of steps that use student rollouts (on-policy). 0 = always dataset, 1 = always on-policy."""
 
-    opd_divergence: str = "reverse_kl"
-    """Divergence to minimise: 'forward_kl', 'reverse_kl', or 'jsd'."""
+    rollout_every_n_steps: int = 1
+    """Regenerate rollouts every N on-policy steps; steps in between reuse cached rollouts."""
 
-    opd_jsd_beta: float = 0.5
-    """Beta coefficient for JSD(beta); interpolates between forward KL (beta→1) and reverse KL (beta→0)."""
+    # ── Veto (reformulated KD target) ─────────────────────────────────────────
+    use_veto: bool = False
+    """If True, replace the teacher distribution with Q ∝ exp(z_T + beta*z_S) as the KD target.
+    Only meaningful when divergence is 'forward_kl' or 'reverse_kl'."""
 
-    opd_num_rollouts: int = 1
-    """Number of student rollouts to generate per prompt."""
+    veto_beta: float = 0.5
+    """Initial value of the veto coefficient beta (mixes student logits into the target)."""
 
-    opd_max_gen_len: int = 256
-    """Maximum number of tokens to generate per rollout."""
+    veto_beta_decay: bool = False
+    """If True, linearly decay veto_beta to 0 over regime.num_steps training steps."""
 
-    opd_use_vllm: bool = False
+    # ── vLLM generation ───────────────────────────────────────────────────────
+    use_vllm: bool = False
     """Use a vLLM engine for rollout generation instead of fairseq2-native sampling."""
 
-    opd_vllm_model: str | None = None
-    """HuggingFace model name for the vLLM engine. If None, inferred from the student asset card's checkpoint field (strips 'hg://' prefix)."""
+    vllm_model: str | None = None
+    """HuggingFace model name for the vLLM engine. If None, inferred from the student asset card."""
 
-    opd_vllm_gpu_utilization: float = 0.4
-    """GPU memory fraction for vLLM KV cache, between 0 and 1. Keep low enough to leave room for FSDP model shards and gradients on the same GPU."""
+    vllm_gpu_utilization: float = 0.4
+    """GPU memory fraction for vLLM KV cache."""
 
-    opd_vllm_max_model_len: int = 4096
-    """Maximum sequence length (prompt + generation) for vLLM. Determines KV cache size; set to max_seq_len + opd_max_gen_len, not the model's native max."""
+    vllm_max_model_len: int = 4096
+    """Maximum sequence length (prompt + generation) for vLLM."""
 
-    opd_rollout_every_n_steps: int = 1
-    """Generate student rollouts every N training steps. Steps in between fall back to dataset responses. Set >1 to trade some on-policy-ness for speed (useful when weight sync + generation is expensive)."""
+    val_skip_rollout: bool = True
+    """If True, validation reuses the last cached training rollout instead of generating new ones.
+    Prevents vLLM from waking up during validation, avoiding OOM when GPU memory is nearly full."""
+
+    kd_chunk_size: int = 0
+    """Number of sequences per forward pass in _compute_kd_loss. 0 = no chunking (single pass).
+    Set to the per-rank dataset batch size to keep peak memory independent of num_rollouts."""
+
+
+@dataclass(kw_only=True)
+class HintonDistillationConfig(LMDistillationConfig):
+    """Hinton distillation preset: sensible defaults for offline logit distillation."""
+
+    kd_algorithm: str = "hinton"
+    temperature: float = 2.0  # Hinton convention: higher T softens distributions
+
+
+@dataclass(kw_only=True)
+class OnPolicyDistillationConfig(LMDistillationConfig):
+    """On-policy distillation (GKD) preset."""
+
+    kd_algorithm: str = "opd"
+    divergence: str = "reverse_kl"

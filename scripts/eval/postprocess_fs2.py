@@ -46,7 +46,8 @@ if "judge" in args.metrics:
         ref = item["tgt"][0] if isinstance(item["tgt"], list) else item["tgt"]
         combined_context = item.get("combined_context", item.get("src", ""))
         judge_scores[i], judge_reasons[i] = calculate_llm_judge_reward(
-            combined_context, ref, item["prediction"], client
+            combined_context, ref, item["prediction"], client,
+            judge_model="gpt-5.4", reasoning_effort="medium",
         )
 
 final_results = []
@@ -64,7 +65,7 @@ for i, item in enumerate(merged):
         l = len(pred)
         len_score = max(0.0, 1.0 - 0.001 * (l - 1500)) if l > 1500 else 1.0
         acc = m.get("acc_score", 0.0)
-        cta = judge_scores[i] or acc
+        cta = judge_scores[i]
         m.update(len_score=len_score, cta_score=cta,
                  final_score=cta + acc + len_score + 0.5 * m.get("lang_score", 0.0))
     final_results.append({"source_file": args.input_file, "reference": item["tgt"],

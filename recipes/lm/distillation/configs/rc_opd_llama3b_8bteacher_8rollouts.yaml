@@ -1,6 +1,6 @@
-# Distillation config: student=llama3_2_1b, teacher=llama3_2_3b
+# Distillation config: student=llama3_2_3b, teacher=llama3_1_8b
 # Data: mHotpotQA multilingual (EN/ID/JA/KO/TH/VI), 5867 train examples
-# Algorithm: Hinton logit distillation
+# Algorithm: On-Policy Distillation (GKD), lambda=1 (always on-policy)
 
 model:
   name: llama3_2_3b_instruct
@@ -20,13 +20,21 @@ dataset:
   config_overrides:
     sources:
       train:
-      - path: /fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual
+      - path: /fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual_rc
         split: train
         weight: 1.0
 
-kd_algorithm: hinton
-hinton_alpha: 0.3
-hinton_temperature: 1.0
+kd_algorithm: opd
+opd_lambda: 1.0
+divergence: reverse_kl
+num_rollouts: 8
+max_gen_len: 64
+kd_chunk_size: 8  # process one rollout-group at a time; keeps peak mem = 1-rollout footprint
+val_skip_rollout: true 
+use_vllm: true
+vllm_model: meta-llama/Llama-3.2-3B-Instruct
+vllm_gpu_utilization: 0.4
+vllm_max_model_len: 2624  # max_seq_len (2560) + max_gen_len (64)
 
 trainer:
   mixed_precision:
@@ -39,7 +47,7 @@ trainer:
 optimizer:
   name: adamw
   config:
-    lr: 5e-5
+    lr: 1e-5
     betas: [0.9, 0.999]
     weight_decay: 0.01
     impl: fused
@@ -47,24 +55,26 @@ optimizer:
 lr_scheduler:
   name: cosine_annealing
   config:
-    num_warmup_steps: 100
+    num_warmup_steps: 20
     final_lr_scale: 0.2
 
 regime:
-  num_steps: 2000
-  validate_every_n_steps: 200
-  checkpoint_every_n_steps: 200
-  publish_metrics_every_n_steps: 10
+  num_steps: 200
+  validate_every_n_steps: 20
+  checkpoint_every_n_steps: 20
+  publish_metrics_every_n_steps: 5
+  keep_last_n_checkpoints: null
+  keep_checkpoint_every_n_steps: null
   save_model_only: false
   export_hugging_face: true
 
 common:
   torch:
-    default_sdpa: torch_flash
+    default_sdpa: torch
   metric_recorders:
     tensorboard:
       enabled: true
     wandb:
       enabled: false
       project: spectrum
-      run_name: distill_llama3_2_1b_hotpotqa_multilingual
+      run_name: distill_llama3_2_3b_hotpotqa_multilingual_opd

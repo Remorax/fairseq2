@@ -11,14 +11,14 @@ set -euo pipefail
 MODEL_NAME=$1
 EXTRA_ARGS=("${@:2}")
 
-TEST_DIR="/fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual/test"
+TEST_DIR="/fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual_rc/test"
 FS2_DIR="/fs/alvis0/viyer/spectrum/fs2/fairseq2"
 PYTHON="/home/viyer/miniconda3/envs/fs2/bin/python3"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 OUTPUT_BASE="/fs/alvis0/viyer/spectrum/fs2/checkpoints/${MODEL_NAME}/outputs"
-TSV_PATH="/fs/alvis0/viyer/spectrum/fs2/results/results.tsv"
+TSV_PATH="/fs/alvis0/viyer/spectrum/fs2/results/results_rc.tsv"
 
 IN_DOMAIN_LANGS=("in" "th" "ko" "vi")
 OUT_DOMAIN_LANGS=("en" "ja")
@@ -64,7 +64,7 @@ dataset:
 seq_generator:
   name: sampling
   config:
-    temperature: 1
+    temperature: 0.9
     max_gen_len: 512
     echo_prompt: false
     sampler:
