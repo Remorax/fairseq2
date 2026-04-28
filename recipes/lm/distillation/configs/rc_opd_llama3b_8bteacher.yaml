@@ -26,7 +26,7 @@ dataset:
 
 kd_algorithm: opd
 opd_lambda: 1.0
-divergence: forward_kl
+divergence: reverse_kl
 num_rollouts: 1
 max_gen_len: 64
 val_skip_rollout: true 

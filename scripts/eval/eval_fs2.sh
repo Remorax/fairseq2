@@ -11,17 +11,31 @@ set -euo pipefail
 
 RESUME=false
 PREFIX=$1
-CKPT_STEPS=${2:-1000}  # default to 1000 if not provided; can be space-separated list
+shift
 
-# Parse --resume out of remaining args, pass everything else to postprocess_fs2.py
+# Parse --resume from any position; first non-flag arg is CKPT_STEPS, the rest go to postprocess_fs2.py
+CKPT_STEPS=""
 EXTRA_ARGS=()
-for arg in "${@:3}"; do
-    if [[ "$arg" == "--resume" ]]; then
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--resume" ]]; then
         RESUME=true
+        shift
+    elif [[ "$1" == --* ]]; then
+        EXTRA_ARGS+=("$1")
+        shift
+        while [[ $# -gt 0 && "$1" != --* ]]; do
+            EXTRA_ARGS+=("$1")
+            shift
+        done
+    elif [[ -z "$CKPT_STEPS" ]]; then
+        CKPT_STEPS="$1"
+        shift
     else
-        EXTRA_ARGS+=("$arg")
+        EXTRA_ARGS+=("$1")
+        shift
     fi
 done
+CKPT_STEPS=${CKPT_STEPS:-1000}  # default to 1000 if not provided; can be space-separated list
 
 # Convert space-separated string to array
 read -ra STEPS_ARRAY <<< "$CKPT_STEPS"
@@ -135,7 +149,7 @@ YAML
 
     _avg() { python3 -c "v=[x for x in '$*'.split() if x!='N/A']; print(f'{sum(float(x) for x in v)/len(v):.2f}' if v else 'N/A')"; }
 
-    ROW="${MODEL_NAME}"
+    ROW="${PREFIX} (${MODEL_NAME})"
     ROW+="\t$(_avg ${LSC[in]} ${LSC[th]} ${LSC[ko]} ${LSC[vi]} ${LSC[en]} ${LSC[ja]})"
     ROW+="\t$(_avg ${ACC[in]} ${ACC[th]} ${ACC[ko]} ${ACC[vi]} ${ACC[en]} ${ACC[ja]})"
     ROW+="\t$(_avg ${CTA[in]} ${CTA[th]} ${CTA[ko]} ${CTA[vi]} ${CTA[en]} ${CTA[ja]})"

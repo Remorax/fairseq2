@@ -110,8 +110,9 @@ LLAMA3_HG_CHAT_TEMPLATE: Final = """{{- bos_token }}
     {%- if message.role == 'user' or message.role == 'system' %}
         {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}
     {%- else %}
+        {{- '<|start_header_id|>assistant<|end_header_id|>\\n\\n' }}
         {%- generation %}
-        {{- '<|start_header_id|>assistant<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}
+        {{- message['content'] | trim + '<|eot_id|>' }}
         {%- endgeneration %}
     {%- endif %}
 {%- endfor %}

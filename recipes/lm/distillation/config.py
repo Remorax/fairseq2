@@ -32,6 +32,12 @@ class LMDistillationConfig(LMSFTConfig):
     jsd_beta: float = 0.5
     """Beta coefficient for JSD(beta); interpolates between forward KL (beta→1) and reverse KL (beta→0)."""
 
+    akl_mu: float = 0.5
+    """Head-mass threshold for AKL: head = smallest top-k of teacher whose cumulative prob ≥ akl_mu."""
+
+    akl_gap: str = "abs"
+    """Point-wise gap function for AKL: 'abs' for |p-q| (paper default) or 'sq' for (p-q)²."""
+
     num_rollouts: int = 1
     """Number of rollouts (or hypotheses) to generate per prompt."""
 
@@ -39,10 +45,12 @@ class LMDistillationConfig(LMSFTConfig):
     """Maximum number of tokens to generate per rollout."""
 
     # ── Hinton-specific ───────────────────────────────────────────────────────
+    # From: https://arxiv.org/abs/1503.02531
     hinton_alpha: float = 0.5
     """Weight of the KD loss. Final loss = (1 - hinton_alpha) * NLL + hinton_alpha * KD."""
 
     # ── On-policy distillation (OPD) ─────────────────────────────────────────
+    # From: https://arxiv.org/abs/2306.13649
     opd_lambda: float = 0.5
     """Fraction of steps that use student rollouts (on-policy). 0 = always dataset, 1 = always on-policy."""
 
@@ -50,6 +58,7 @@ class LMDistillationConfig(LMSFTConfig):
     """Regenerate rollouts every N on-policy steps; steps in between reuse cached rollouts."""
 
     # ── Veto (reformulated KD target) ─────────────────────────────────────────
+    # From: https://arxiv.org/abs/2601.07155v1
     use_veto: bool = False
     """If True, replace the teacher distribution with Q ∝ exp(z_T + beta*z_S) as the KD target.
     Only meaningful when divergence is 'forward_kl' or 'reverse_kl'."""
@@ -80,6 +89,12 @@ class LMDistillationConfig(LMSFTConfig):
     kd_chunk_size: int = 0
     """Number of sequences per forward pass in _compute_kd_loss. 0 = no chunking (single pass).
     Set to the per-rank dataset batch size to keep peak memory independent of num_rollouts."""
+
+    eval_metrics: list[str] = field(default_factory=list)
+    """Metrics to compute on the validation set via generation. Choices: recall, em, lang, judge. Empty = disabled."""
+
+    eval_max_gen_len: int = 512
+    """Max tokens to generate per example when eval_metrics is enabled."""
 
 
 @dataclass(kw_only=True)

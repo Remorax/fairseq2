@@ -33,7 +33,8 @@ if TYPE_CHECKING:
 
 
 class HintonDistillationUnit(LMSFTUnit):
-    """Hinton et al. logit distillation: L = (1-α)·L_NLL + α·L_KD."""
+    """Hinton et al. logit distillation: L = (1-α)·L_NLL + α·L_KD.
+    From: https://arxiv.org/abs/1503.02531"""
 
     def __init__(
         self, model: Module, teacher: Module, config: LMDistillationConfig, tokenizer: "Tokenizer", model_holder: Any | None = None
@@ -44,6 +45,8 @@ class HintonDistillationUnit(LMSFTUnit):
         self._temperature = config.temperature
         self._divergence = config.divergence
         self._jsd_beta = config.jsd_beta
+        self._akl_mu = config.akl_mu
+        self._akl_gap = config.akl_gap
 
     @override
     def prepare_metric_bag(self, metric_bag: MetricBag) -> None:
@@ -91,6 +94,8 @@ class HintonDistillationUnit(LMSFTUnit):
             teacher_logits / self._temperature,
             self._divergence,
             self._jsd_beta,
+            self._akl_mu,
+            self._akl_gap,
         ) * (self._temperature ** 2)
 
         loss = (1.0 - self._alpha) * nll_loss + self._alpha * kd_loss

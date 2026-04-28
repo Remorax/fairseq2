@@ -49,15 +49,15 @@ def _silence_vllm_loggers() -> None:
 
 def _forward_kl(student_log_probs: Tensor, teacher_probs: Tensor) -> Tensor:
     """KL(teacher || student): cross-entropy of teacher soft targets onto student.
-    Summed over all target token positions."""
-    return -(teacher_probs * student_log_probs).sum()
+    Per-token (summed over vocab); shape (N,)."""
+    return -(teacher_probs * student_log_probs).sum(dim=-1)
 
 
 def _reverse_kl(
     student_log_probs: Tensor, student_probs: Tensor, teacher_log_probs: Tensor
 ) -> Tensor:
-    """KL(student || teacher): summed over all target token positions."""
-    return (student_probs * (student_log_probs - teacher_log_probs)).sum()
+    """KL(student || teacher); per-token (summed over vocab); shape (N,)."""
+    return (student_probs * (student_log_probs - teacher_log_probs)).sum(dim=-1)
 
 
 def _jsd(
@@ -68,12 +68,54 @@ def _jsd(
     beta: float,
 ) -> Tensor:
     """JSD(beta)(teacher || student) = beta*KL(teacher||M) + (1-beta)*KL(student||M)
-    where M = beta*teacher + (1-beta)*student.  Summed over all target token positions."""
+    where M = beta*teacher + (1-beta)*student.  Per-token (summed over vocab); shape (N,)."""
     M = beta * teacher_probs + (1.0 - beta) * student_probs
     log_M = M.clamp(min=1e-12).log()
-    kl_t = (teacher_probs * (teacher_log_probs - log_M)).sum()
-    kl_s = (student_probs * (student_log_probs - log_M)).sum()
+    kl_t = (teacher_probs * (teacher_log_probs - log_M)).sum(dim=-1)
+    kl_s = (student_probs * (student_log_probs - log_M)).sum(dim=-1)
     return beta * kl_t + (1.0 - beta) * kl_s
+
+
+def _adaptive_kl(
+    student_log_probs: Tensor,
+    student_probs: Tensor,
+    teacher_log_probs: Tensor,
+    teacher_probs: Tensor,
+    mu: float,
+    gap: str,
+) -> Tensor:
+    """Adaptive KL (Wu et al., https://arxiv.org/abs/2404.02657).
+
+    Per-token convex combination of FKL and RKL whose weights are determined by
+    the head-vs-tail point-wise gap of the teacher distribution.  The "head" is
+    the smallest top-k of teacher probs whose cumulative mass reaches `mu`.
+    Weights are stop-grad: gradient flows only through FKL/RKL.
+    """
+    # Head mask M: 1 on the smallest top-k positions of teacher probs whose
+    # cumulative mass ≥ mu.  Position i is in head iff prefix-mass before i < mu.
+    sorted_probs, sorted_idx = teacher_probs.sort(dim=-1, descending=True)
+    in_head_sorted = (sorted_probs.cumsum(dim=-1) - sorted_probs) < mu
+    M = torch.zeros_like(teacher_probs).scatter_(
+        -1, sorted_idx, in_head_sorted.to(teacher_probs.dtype)
+    )
+
+    with torch.no_grad():
+        diff = teacher_probs - student_probs
+        if gap == "abs":
+            point_gap = diff.abs()
+        elif gap == "sq":
+            point_gap = diff * diff
+        else:
+            raise ValueError(f"Unknown akl_gap '{gap}'. Choose from: abs, sq")
+        g_head = (M * point_gap).sum(dim=-1)
+        g_tail = point_gap.sum(dim=-1) - g_head
+        denom = (g_head + g_tail).clamp(min=1e-12)
+        w_head = g_head / denom
+        w_tail = g_tail / denom
+
+    fkl = _forward_kl(student_log_probs, teacher_probs)
+    rkl = _reverse_kl(student_log_probs, student_probs, teacher_log_probs)
+    return (w_head * fkl + w_tail * rkl).sum()
 
 
 def compute_veto_divergence(
@@ -81,6 +123,8 @@ def compute_veto_divergence(
     teacher_logits: Tensor,
     divergence: str,
     beta: float,
+    akl_mu: float = 0.5,
+    akl_gap: str = "abs",
 ) -> Tensor:
     """Veto divergence: uses Q ∝ exp(z_T + beta*z_S) as the KD target.
 
@@ -91,25 +135,27 @@ def compute_veto_divergence(
     model forward is needed.
     """
     # Upcast to fp32 (same reason as compute_divergence: 128K-vocab bf16
-    # log_softmax accumulates significant error).
-    s_f = student_logits.float()
-    t_f = teacher_logits.float()
-
-    # log Q = log_softmax(z_T + beta * stop_grad(z_S)); no grad wrt theta.
-    log_q = F.log_softmax(t_f + beta * s_f.detach(), dim=-1)
-    student_log_probs = F.log_softmax(s_f, dim=-1)
+    # log_softmax accumulates significant error). log Q uses detached student
+    # logits so Q is a stop-grad target; gradient flows only through
+    # student_log_probs.
+    log_q = F.log_softmax(
+        teacher_logits.float() + beta * student_logits.detach().float(), dim=-1
+    )
+    q_probs = log_q.exp()
+    student_log_probs = F.log_softmax(student_logits.float(), dim=-1)
 
     if divergence == "forward_kl":
-        # KL(Q || P_theta): only the cross-entropy term has nonzero grad.
-        q = log_q.exp()
-        return -(q * student_log_probs).sum()
+        # KL(Q || P_theta): only the cross-entropy term has nonzero grad wrt theta.
+        return _forward_kl(student_log_probs, q_probs).sum()
     elif divergence == "reverse_kl":
-        # KL(P_theta || Q).
         student_probs = student_log_probs.exp()
-        return (student_probs * (student_log_probs - log_q)).sum()
+        return _reverse_kl(student_log_probs, student_probs, log_q).sum()
+    elif divergence == "akl":
+        student_probs = student_log_probs.exp()
+        return _adaptive_kl(student_log_probs, student_probs, log_q, q_probs, akl_mu, akl_gap)
     else:
         raise ValueError(
-            f"Veto supports 'forward_kl' or 'reverse_kl', got '{divergence}'."
+            f"Veto supports 'forward_kl', 'reverse_kl', or 'akl', got '{divergence}'."
         )
 
 
@@ -118,14 +164,18 @@ def compute_divergence(
     teacher_logits: Tensor,
     divergence: str,
     jsd_beta: float,
+    akl_mu: float = 0.5,
+    akl_gap: str = "abs",
 ) -> Tensor:
     """Route (student_logits, teacher_logits) → scalar divergence loss.
 
     Args:
         student_logits: (N, V) raw logits at target positions, requires_grad=True
         teacher_logits: (N, V) raw logits at target positions, no_grad
-        divergence:     'forward_kl' | 'reverse_kl' | 'jsd'
+        divergence:     'forward_kl' | 'reverse_kl' | 'jsd' | 'akl'
         jsd_beta:       interpolation coefficient for JSD (ignored otherwise)
+        akl_mu:         head-mass threshold for AKL (ignored otherwise)
+        akl_gap:        point-wise gap function for AKL: 'abs' or 'sq' (ignored otherwise)
     """
     # Upcast both to fp32 before softmax. With a 128K Llama vocab, bf16 log_softmax
     # accumulates significant error in logsumexp; asymmetric precision (student bf16,
@@ -135,16 +185,19 @@ def compute_divergence(
     teacher_probs = teacher_log_probs.exp()
 
     if divergence == "forward_kl":
-        return _forward_kl(student_log_probs, teacher_probs)
+        return _forward_kl(student_log_probs, teacher_probs).sum()
     elif divergence == "reverse_kl":
         student_probs = student_log_probs.exp()
-        return _reverse_kl(student_log_probs, student_probs, teacher_log_probs)
+        return _reverse_kl(student_log_probs, student_probs, teacher_log_probs).sum()
     elif divergence == "jsd":
         student_probs = student_log_probs.exp()
-        return _jsd(student_log_probs, student_probs, teacher_log_probs, teacher_probs, jsd_beta)
+        return _jsd(student_log_probs, student_probs, teacher_log_probs, teacher_probs, jsd_beta).sum()
+    elif divergence == "akl":
+        student_probs = student_log_probs.exp()
+        return _adaptive_kl(student_log_probs, student_probs, teacher_log_probs, teacher_probs, akl_mu, akl_gap)
     else:
         raise ValueError(
-            f"Unknown divergence '{divergence}'. Choose from: forward_kl, reverse_kl, jsd"
+            f"Unknown divergence '{divergence}'. Choose from: forward_kl, reverse_kl, jsd, akl"
         )
 
 

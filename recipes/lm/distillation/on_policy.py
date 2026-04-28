@@ -59,6 +59,8 @@ class OnPolicyDistillationUnit(LMSFTUnit):
     Rollouts can be cached for `opd_rollout_every_n_steps` consecutive
     on-policy steps before being regenerated, amortising the weight-sync +
     generation cost when using vLLM.
+    
+    From: https://arxiv.org/abs/2306.13649
     """
 
     def __init__(
@@ -73,6 +75,8 @@ class OnPolicyDistillationUnit(LMSFTUnit):
         self._teacher = teacher
         self._divergence = config.divergence
         self._jsd_beta = config.jsd_beta
+        self._akl_mu = config.akl_mu
+        self._akl_gap = config.akl_gap
         self._lambda = config.opd_lambda
         self._num_rollouts = config.num_rollouts
         self._max_gen_len = config.max_gen_len
@@ -128,6 +132,17 @@ class OnPolicyDistillationUnit(LMSFTUnit):
         add_nll_loss_metric(metric_bag)
         add_seq_batch_metrics(metric_bag)
         metric_bag.add("kd_loss", Mean())
+
+    @override
+    def set_step_nr(self, step_nr: int) -> None:
+        self._step_nr = step_nr
+
+    def _current_veto_beta(self) -> float:
+        if not self._veto_beta_decay or not self._num_steps:
+            return self._veto_beta
+        # Linear decay from veto_beta at step 0 to 0 at step num_steps.
+        frac = max(0.0, 1.0 - self._step_nr / self._num_steps)
+        return self._veto_beta * frac
 
     @override
     def process_batch(
@@ -321,7 +336,14 @@ class OnPolicyDistillationUnit(LMSFTUnit):
                     c_teacher = c_teacher_full.view(-1, c_teacher_full.size(-1))
                 del c_teacher_full
 
-            return compute_divergence(c_student, c_teacher, self._divergence, self._jsd_beta)
+            if self._use_veto:
+                return compute_veto_divergence(
+                    c_student, c_teacher, self._divergence, self._current_veto_beta(),
+                    self._akl_mu, self._akl_gap,
+                )
+            return compute_divergence(
+                c_student, c_teacher, self._divergence, self._jsd_beta, self._akl_mu, self._akl_gap
+            )
 
         chunk_size = self._kd_chunk_size
         if chunk_size > 0:

@@ -1,0 +1,83 @@
+# Distillation config: student=llama3_2_3b, teacher=llama3_1_8b
+# Data: mHotpotQA multilingual (EN/ID/JA/KO/TH/VI), 5867 train examples
+# Algorithm: On-Policy Distillation (GKD), lambda=1 (always on-policy)
+
+model:
+  name: llama3_2_3b_instruct
+  dtype: bfloat16
+
+teacher_model:
+  name: llama3_1_8b_instruct
+  dtype: bfloat16
+
+tokenizer:
+  name: llama3_2_3b_instruct
+
+dataset:
+  chat_mode: true
+  max_seq_len: 2560
+  max_num_tokens: 2560
+  config_overrides:
+    sources:
+      train:
+      - path: /fs/alvis0/viyer/spectrum/fs2/data/hotpotqa_multilingual_rc
+        split: train
+        weight: 1.0
+
+kd_algorithm: opd
+opd_lambda: 1.0
+divergence: akl
+akl_mu: 0.2
+use_veto: true
+veto_beta: 0.8
+veto_beta_decay: true
+num_rollouts: 1
+max_gen_len: 64
+val_skip_rollout: true 
+use_vllm: true
+vllm_model: meta-llama/Llama-3.2-3B-Instruct
+vllm_gpu_utilization: 0.4
+vllm_max_model_len: 2624  # max_seq_len (2560) + max_gen_len (64)
+
+trainer:
+  mixed_precision:
+    mode: static
+    dtype: bfloat16
+  activation_checkpointing:
+    mode: layerwise
+  data_parallelism: fsdp
+
+optimizer:
+  name: adamw
+  config:
+    lr: 1e-5
+    betas: [0.9, 0.999]
+    weight_decay: 0.01
+    impl: fused
+
+lr_scheduler:
+  name: cosine_annealing
+  config:
+    num_warmup_steps: 20
+    final_lr_scale: 0.2
+
+regime:
+  num_steps: 200
+  validate_every_n_steps: 40
+  checkpoint_every_n_steps: 40
+  publish_metrics_every_n_steps: 5
+  keep_last_n_checkpoints: null
+  keep_checkpoint_every_n_steps: null
+  save_model_only: false
+  export_hugging_face: true
+
+common:
+  torch:
+    default_sdpa: torch
+  metric_recorders:
+    tensorboard:
+      enabled: true
+    wandb:
+      enabled: false
+      project: spectrum
+      run_name: distill_llama3_2_3b_hotpotqa_multilingual_opd
