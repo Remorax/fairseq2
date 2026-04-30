@@ -102,7 +102,13 @@ class LMDistillationRecipe(LMSFTRecipe):
     @override
     def _make_eval_unit(self, dp_model: Module) -> EvalUnit[SequenceBatch]:
         if self._distill_config is not None and self._distill_config.eval_metrics and self._tokenizer is not None:
-            return LMMetricsEvalUnit(dp_model, self._tokenizer, set(self._distill_config.eval_metrics), self._distill_config.eval_max_gen_len)
+            return LMMetricsEvalUnit(
+                dp_model,
+                self._tokenizer,
+                set(self._distill_config.eval_metrics),
+                self._distill_config.eval_max_gen_len,
+                judge_prompt=self._distill_config.eval_judge_prompt,
+            )
         if self._teacher is None or self._distill_config is None:
             from ..sft.recipe import LMLossEvalUnit
             return LMLossEvalUnit(dp_model)
@@ -275,25 +281,25 @@ class LMMetricsEvalUnit(EvalUnit[SequenceBatch]):
         tokenizer: Tokenizer,
         metrics: set[str],
         max_gen_len: int = 512,
+        judge_prompt: str = "",
     ) -> None:
-        import sys
-        _path = "/fs/alvis0/viyer/spectrum/TR-RAG/scripts/eval"
-        if _path not in sys.path:
-            sys.path.insert(0, _path)
-        from metrics import (  # type: ignore[import]
+        from fairseq2.metrics.text import (
+            LangConsistencyChecker,
+            LlmJudge,
+            LlmJudgeConfig,
             _load_api_key,
             calculate_3gram_recall_score,
             calculate_em_score,
-            calculate_lang_consistency,
-            calculate_llm_judge_reward,
         )
 
         self._model = model
         self._metrics = metrics
         self._calc_recall = calculate_3gram_recall_score
         self._calc_em = calculate_em_score
-        self._calc_lang = calculate_lang_consistency
-        self._calc_judge = calculate_llm_judge_reward
+        self._lang_checker = LangConsistencyChecker() if "lang" in metrics else None
+        self._judge = (
+            LlmJudge(LlmJudgeConfig(prompt=judge_prompt)) if "judge" in metrics else None
+        )
         self._decoder = tokenizer.create_decoder(skip_special_tokens=True)
         self._generator = SamplingSequenceGenerator(
             model=cast(CausalLM, model),
@@ -364,9 +370,9 @@ class LMMetricsEvalUnit(EvalUnit[SequenceBatch]):
             if "em" in self._metrics:
                 metric_bag.get("em_score", Mean).update(self._calc_em(pred, ref), weight=1)
             if "lang" in self._metrics:
-                score = 1.0 if self._calc_lang(pred, ref) else 0.0
+                score = 1.0 if self._lang_checker.check(pred, ref) else 0.0
                 metric_bag.get("lang_score", Mean).update(score, weight=1)
             if "judge" in self._metrics:
                 context_text = self._decoder(batch.seqs[i, :p_len])
-                score, _ = self._calc_judge(context_text, ref, pred, self._judge_client)
+                score, _ = self._judge.score(context_text, ref, pred, client=self._judge_client)
                 metric_bag.get("cta_score", Mean).update(score, weight=1)

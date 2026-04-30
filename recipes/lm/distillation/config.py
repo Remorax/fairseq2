@@ -96,6 +96,10 @@ class LMDistillationConfig(LMSFTConfig):
     eval_max_gen_len: int = 512
     """Max tokens to generate per example when eval_metrics is enabled."""
 
+    eval_judge_prompt: str = ""
+    """Prompt template for the LLM judge (only used when 'judge' is in eval_metrics).
+    Must be a `.format()` template accepting `question`, `reference`, `model_response` keys."""
+
 
 @dataclass(kw_only=True)
 class HintonDistillationConfig(LMDistillationConfig):
